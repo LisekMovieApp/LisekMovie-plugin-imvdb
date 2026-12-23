@@ -7,69 +7,112 @@
 //! the `IMVDB-APP-KEY` header.
 //!
 //! - search: `GET /api/v1/search/videos?q={query}`
-//! - details: `GET /api/v1/video/{id}?include=credits`
+//! - details: `GET /api/v1/video/{id}?include=credits,featured,sources,countries,popularity`
 //!
 //! A match fills `imvdb_id`, the title as `Artist - Song`, the year, the
 //! genre "Music Video", the directors' names (`fields.directors`) and the
 //! video's still as poster and backdrop.
 
-use std::time::Duration;
+#![cfg_attr(
+    not(test),
+    warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 use async_trait::async_trait;
 use lisek_plugin_api::{
     MediaKind, MetadataProvider, MovieQuery, ProviderCandidate, ProviderError, ProviderMatch,
-    SeriesQuery, normalize_query_title,
+    SeriesQuery, extended, lenient, net, normalize_query_title,
 };
 use serde::Deserialize;
 
 const DEFAULT_BASE_URL: &str = "https://imvdb.com/api/v1";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Parts of a video's record asked for with it (one request).
+const INCLUDE: &str = "credits,featured,sources,countries,popularity";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawArtist {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     name: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawImage {
     /// Original size.
+    #[serde(default, deserialize_with = "lenient::text")]
     o: Option<String>,
     /// Large.
+    #[serde(default, deserialize_with = "lenient::text")]
     l: Option<String>,
     /// Small.
+    #[serde(default, deserialize_with = "lenient::text")]
     s: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawCrew {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     entity_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     position_name: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawCredits {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     crew: Vec<RawCrew>,
+}
+
+/// Where the video can be watched (`include=sources`).
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawSource {
+    #[serde(default, deserialize_with = "lenient::string")]
+    source: String,
+    #[serde(default, deserialize_with = "lenient::string")]
+    source_data: String,
+    #[serde(default, deserialize_with = "lenient::boolean")]
+    is_primary: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawCountry {
+    #[serde(default, deserialize_with = "lenient::string")]
+    name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawPopularity {
+    #[serde(default, deserialize_with = "lenient::int")]
+    views_all_time: Option<i64>,
 }
 
 /// One music video.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ImvdbVideo {
     pub id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::string")]
     song_title: String,
+    #[serde(default, deserialize_with = "lenient::int")]
     year: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     artists: Vec<RawArtist>,
     #[serde(default)]
     image: RawImage,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::text")]
     version_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::object")]
     credits: Option<RawCredits>,
+    #[serde(default, deserialize_with = "lenient::list")]
+    featured_artists: Vec<RawArtist>,
+    #[serde(default, deserialize_with = "lenient::list")]
+    sources: Vec<RawSource>,
+    #[serde(default, deserialize_with = "lenient::list")]
+    countries: Vec<RawCountry>,
+    #[serde(default, deserialize_with = "lenient::object")]
+    popularity: Option<RawPopularity>,
+    #[serde(default, deserialize_with = "lenient::text")]
+    aspect_ratio: Option<String>,
+    #[serde(default, deserialize_with = "lenient::text")]
+    production_status: Option<String>,
 }
 
 impl ImvdbVideo {
@@ -106,6 +149,38 @@ impl ImvdbVideo {
             .collect()
     }
 
+    fn attach_extended(&self, fields: &mut serde_json::Value) {
+        let crew: Vec<_> = self
+            .credits
+            .iter()
+            .flat_map(|c| c.crew.iter())
+            .map(|c| serde_json::json!({ "role": c.position_name, "name": c.entity_name }))
+            .collect();
+        extended::attach(fields, "staff", serde_json::json!(crew));
+        let videos: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|s| !s.source_data.is_empty())
+            .map(|s| serde_json::json!({ "site": s.source, "id": s.source_data, "primary": s.is_primary }))
+            .collect();
+        extended::attach(fields, "videos", serde_json::json!(videos));
+        let names =
+            |artists: &[RawArtist]| artists.iter().map(|a| a.name.clone()).collect::<Vec<_>>();
+        extended::attach(
+            fields,
+            "facts",
+            serde_json::json!({
+                "song": self.song_title,
+                "artists": names(&self.artists),
+                "featured_artists": names(&self.featured_artists),
+                "countries": self.countries.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+                "aspect_ratio": self.aspect_ratio,
+                "production_status": self.production_status,
+                "views": self.popularity.as_ref().and_then(|p| p.views_all_time),
+            }),
+        );
+    }
+
     fn to_match(&self, with_title: bool) -> ProviderMatch {
         let mut fields = serde_json::json!({
             "imvdb_id": self.id,
@@ -113,6 +188,7 @@ impl ImvdbVideo {
             "genres": ["Music Video"],
             "directors": self.directors(),
         });
+        self.attach_extended(&mut fields);
         if with_title {
             fields["title"] = serde_json::json!(self.display_title());
             fields["year"] = serde_json::json!(self.year);
@@ -129,7 +205,7 @@ impl ImvdbVideo {
 
 #[derive(Debug, Deserialize)]
 struct SearchResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient::list")]
     results: Vec<ImvdbVideo>,
 }
 
@@ -143,10 +219,7 @@ pub struct ImvdbClient {
 impl ImvdbClient {
     pub fn with_base_url(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
         Self {
-            http: reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .build()
-                .unwrap_or_default(),
+            http: net::client(),
             api_key: api_key.into(),
             base_url: base_url.into(),
         }
@@ -165,21 +238,11 @@ impl ImvdbClient {
             .query(query)
             .send()
             .await
-            .map_err(|err| ProviderError::Request(err.to_string()))?;
-        match response.status() {
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
-                return Err(ProviderError::Unauthorized);
-            }
-            reqwest::StatusCode::NOT_FOUND => return Ok(None),
-            _ => {}
+            .map_err(net::request_error)?;
+        match net::check(response)? {
+            Some(response) => net::json(response).await.map(Some),
+            None => Ok(None),
         }
-        response
-            .error_for_status()
-            .map_err(|err| ProviderError::Request(err.to_string()))?
-            .json()
-            .await
-            .map(Some)
-            .map_err(|err| ProviderError::UnexpectedResponse(err.to_string()))
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<ImvdbVideo>, ProviderError> {
@@ -188,15 +251,14 @@ impl ImvdbClient {
     }
 
     pub async fn video(&self, id: u64) -> Result<Option<ImvdbVideo>, ProviderError> {
-        self.get(&format!("/video/{id}"), &[("include", "credits")])
+        self.get(&format!("/video/{id}"), &[("include", INCLUDE)])
             .await
     }
 }
 
 /// The [`MetadataProvider`] for `"imvdb"`.
 pub struct ImvdbProvider {
-    api_key: String,
-    base_url: String,
+    client: ImvdbClient,
 }
 
 impl ImvdbProvider {
@@ -206,13 +268,8 @@ impl ImvdbProvider {
 
     pub fn with_base_url(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
         Self {
-            api_key: api_key.into(),
-            base_url: base_url.into(),
+            client: ImvdbClient::with_base_url(api_key, base_url),
         }
-    }
-
-    fn client(&self) -> ImvdbClient {
-        ImvdbClient::with_base_url(self.api_key.clone(), self.base_url.clone())
     }
 }
 
@@ -224,18 +281,27 @@ impl MetadataProvider for ImvdbProvider {
 
     /// Strict: the file name (`Artist - Song`) must equal the video's
     /// title after normalization, so a feature film never becomes a music
-    /// video.
+    /// video. The year may differ by one: a file often carries the song's
+    /// year, not the video's.
     async fn find_movie(
         &self,
         query: &MovieQuery<'_>,
         _lang: &str,
     ) -> Result<Option<ProviderMatch>, ProviderError> {
         let wanted = normalize_query_title(query.title);
-        let found = self.client().search(query.title).await?;
-        let Some(video) = found.into_iter().find(|v| {
-            normalize_query_title(&v.display_title()) == wanted
-                && query.year.is_none_or(|y| v.year == Some(y))
-        }) else {
+        let found = self.client.search(query.title).await?;
+        let same_title: Vec<_> = found
+            .into_iter()
+            .filter(|v| normalize_query_title(&v.display_title()) == wanted)
+            .collect();
+        let within = |years: i32| {
+            same_title.iter().find(|v| {
+                query
+                    .year
+                    .is_none_or(|y| v.year.is_some_and(|found| (found - y).abs() <= years))
+            })
+        };
+        let Some(video) = within(0).or_else(|| within(1)) else {
             return Ok(None);
         };
         Ok(Some(video.to_match(false)))
@@ -260,11 +326,11 @@ impl MetadataProvider for ImvdbProvider {
             return Ok(Vec::new());
         }
         Ok(self
-            .client()
+            .client
             .search(title)
             .await?
             .into_iter()
-            .filter(|v| year.is_none_or(|y| v.year == Some(y)))
+            .filter(|v| year.is_none_or(|y| v.year.is_some_and(|found| (found - y).abs() <= 1)))
             .take(10)
             .map(|v| ProviderCandidate {
                 provider_id: v.id.to_string(),
@@ -288,7 +354,20 @@ impl MetadataProvider for ImvdbProvider {
         let Ok(id) = provider_id.trim().parse::<u64>() else {
             return Ok(None);
         };
-        Ok(self.client().video(id).await?.map(|v| v.to_match(true)))
+        Ok(self.client.video(id).await?.map(|v| v.to_match(true)))
+    }
+
+    fn capabilities(&self) -> &'static [extended::Capability] {
+        const ALL: &[extended::Capability] = &[
+            extended::free("staff"),
+            extended::free("videos"),
+            extended::free("facts"),
+        ];
+        ALL
+    }
+
+    async fn check(&self) -> Result<(), ProviderError> {
+        self.client.search("a").await.map(|_| ())
     }
 }
 
@@ -323,7 +402,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/video/121779770452"))
-            .and(query_param("include", "credits"))
+            .and(query_param("include", INCLUDE))
             .respond_with(ResponseTemplate::new(200).set_body_json(video()))
             .mount(&server)
             .await;
@@ -416,6 +495,43 @@ mod tests {
             provider.search(MediaKind::Movie, "x", None, "en").await,
             Err(ProviderError::Unauthorized)
         ));
+    }
+
+    /// `include` parts: <https://imvdb.com/developers/api>. The names inside
+    /// `sources`, `countries` and `popularity` are not verified with a real
+    /// answer; anything else than expected is left out.
+    #[tokio::test]
+    async fn a_neighbouring_year_matches_and_extra_data_is_kept() {
+        let mut odd = video();
+        odd["year"] = serde_json::json!("2014");
+        odd["sources"] = serde_json::json!([{ "source": "youtube", "source_data": "nfWlot6h_JM", "is_primary": true }, 7]);
+        odd["countries"] = serde_json::json!("none");
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "results": [odd, { "song_title": "no id" }] }),
+                ),
+            )
+            .mount(&server)
+            .await;
+        let provider = ImvdbProvider::with_base_url("k", server.uri());
+        let ask = |year| {
+            let provider = &provider;
+            async move {
+                let query = MovieQuery {
+                    title: "Taylor Swift - Shake It Off",
+                    year: Some(year),
+                };
+                provider.find_movie(&query, "en").await.unwrap()
+            }
+        };
+        let found = ask(2015).await.unwrap();
+        assert_eq!(
+            found.fields[extended::KEY]["videos"][0]["id"],
+            "nfWlot6h_JM"
+        );
+        assert!(ask(2019).await.is_none());
     }
 
     #[test]
